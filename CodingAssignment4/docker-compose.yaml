@@ -1,0 +1,50 @@
+# 3-node cluster in Docker (optional; the fastest way on a laptop is cluster.py, no Docker).
+#   docker compose up -d --build --wait
+#   docker compose run --rm bench                 # benchmark inside the Docker network
+#   docker compose down -v                        # stop and delete the data volumes
+x-store: &store
+  build:
+    context: ..                              # repo root, so the image can include CodingAssignment3/
+    dockerfile: CodingAssignment4/Dockerfile
+  image: kv-store-ca4
+  pull_policy: build
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/')"]
+    interval: 2s
+    timeout: 2s
+    retries: 15
+
+services:
+  store1:
+    <<: *store
+    command: ["python", "fast_server.py", "--host", "0.0.0.0", "--port", "8080", "--node-id", "store1", "--data-dir", "/app/data"]
+    ports: ["8081:8080"]
+    volumes: ["store1-data:/app/data"]
+  store2:
+    <<: *store
+    command: ["python", "fast_server.py", "--host", "0.0.0.0", "--port", "8080", "--node-id", "store2", "--data-dir", "/app/data"]
+    ports: ["8082:8080"]
+    volumes: ["store2-data:/app/data"]
+  store3:
+    <<: *store
+    command: ["python", "fast_server.py", "--host", "0.0.0.0", "--port", "8080", "--node-id", "store3", "--data-dir", "/app/data"]
+    ports: ["8083:8080"]
+    volumes: ["store3-data:/app/data"]
+  bench:
+    image: kv-store-ca4
+    pull_policy: build
+    build:
+      context: ..
+      dockerfile: CodingAssignment4/Dockerfile
+    profiles: ["tools"]
+    depends_on:
+      store1: {condition: service_healthy}
+      store2: {condition: service_healthy}
+      store3: {condition: service_healthy}
+    entrypoint: ["python", "benchmark.py", "--urls", "http://store1:8080,http://store2:8080,http://store3:8080"]
+    volumes: ["./results:/app/CodingAssignment4/results"]
+
+volumes:
+  store1-data:
+  store2-data:
+  store3-data:
