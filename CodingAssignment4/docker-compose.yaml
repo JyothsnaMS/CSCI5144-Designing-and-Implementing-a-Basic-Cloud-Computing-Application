@@ -6,6 +6,8 @@ x-store: &store
   build:
     context: ..                              # repo root, so the image can include CodingAssignment3/
     dockerfile: CodingAssignment4/Dockerfile
+  image: kv-store-ca4
+  pull_policy: build
   healthcheck:
     test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/')"]
     interval: 2s
@@ -29,6 +31,8 @@ services:
     ports: ["8083:8080"]
     volumes: ["store3-data:/app/data"]
   bench:
+    image: kv-store-ca4
+    pull_policy: build
     build:
       context: ..
       dockerfile: CodingAssignment4/Dockerfile
