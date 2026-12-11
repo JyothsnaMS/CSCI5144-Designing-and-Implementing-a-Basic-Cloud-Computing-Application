@@ -26,11 +26,10 @@ import signal
 import sys
 from urllib.parse import unquote
 
-# Reuse the Coding Assignment 3 storage code instead of copying it into this folder.
-CA3_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "CodingAssignment3")
-sys.path.insert(0, os.path.abspath(CA3_DIR))
+# Reuse the Coding Assignment 3 storage code (ca3/store.py is an unchanged copy, so this folder runs on its own).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ca3"))
 
-from store import KVStore  # noqa: E402  (CodingAssignment3/store.py)
+from store import KVStore  # noqa: E402  (copy of CodingAssignment3/store.py)
 
 MAX_KEY_LENGTH = 256
 MAX_BODY_SIZE = 1024 * 1024          # 1 MiB, same limit as Coding Assignment 3

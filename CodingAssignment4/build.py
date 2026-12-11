@@ -54,10 +54,24 @@ def find_kvnode(rebuild=False, quiet=True):
         if os.path.exists(local) and works(local):
             return local
     if os.path.exists(prebuilt):
-        os.chmod(prebuilt, 0o755)
+        prepare(prebuilt)
         if works(prebuilt):
             return prebuilt
     return None
+
+
+def prepare(path):
+    """Make a prebuilt binary runnable: some unzip tools drop the execute bit, and macOS blocks
+    files marked as downloaded from the internet (quarantine)."""
+    try:
+        os.chmod(path, 0o755)
+    except OSError:
+        pass
+    if sys.platform == "darwin":
+        try:
+            subprocess.run(["xattr", "-d", "com.apple.quarantine", path], capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 if __name__ == "__main__":

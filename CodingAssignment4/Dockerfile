@@ -5,8 +5,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /kvnode .
 
 FROM python:3.11-alpine
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-COPY CodingAssignment3/hash_ring.py CodingAssignment3/store.py /app/CodingAssignment3/
 WORKDIR /app/CodingAssignment4
+COPY CodingAssignment4/ca3/ ./ca3/
 COPY --from=build /kvnode /usr/local/bin/kvnode
 COPY CodingAssignment4/benchmark.py CodingAssignment4/fast_server.py CodingAssignment4/tune.py ./
 EXPOSE 8080
