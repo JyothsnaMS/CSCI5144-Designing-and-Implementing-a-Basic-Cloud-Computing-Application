@@ -9,3 +9,5 @@ CodingAssignment4/logs/
 CodingAssignment4/cluster.pids
 CodingAssignment4/results/tuning_runs/
 CodingAssignment4/kvnode/kvnode-*
+.venv/
+data/
