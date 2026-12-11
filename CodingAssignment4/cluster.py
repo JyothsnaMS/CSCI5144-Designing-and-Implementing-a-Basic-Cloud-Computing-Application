@@ -1,13 +1,3 @@
-"""Start, check and stop the 3-node cluster on this computer (no Docker needed).
-
-  python3 cluster.py start          # start store1-3 on ports 8081-8083 (keeps old data)
-  python3 cluster.py start --fresh  # delete old data first
-  python3 cluster.py status
-  python3 cluster.py stop           # stops cleanly: each store saves a final snapshot
-
-Each store is a separate process with its own data folder (data/store1 ...) and log file
-(logs/store1.log). Process ids are kept in cluster.pids so `stop` knows what to stop.
-"""
 import argparse
 import json
 import os
@@ -17,6 +7,8 @@ import subprocess
 import sys
 import time
 from urllib.request import urlopen
+
+from build import find_kvnode
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PID_FILE = os.path.join(HERE, "cluster.pids")
@@ -31,25 +23,52 @@ def is_up(port):
         return None
 
 
-def start(fresh):
+def node_command(name, port, args):
+    data_dir = os.path.join(HERE, "data", name)
+    common = ["--host", args.host, "--port", str(port), "--data-dir", data_dir, "--node-id", name]
+    kvnode = None if args.python else find_kvnode()
+    if kvnode:
+        extra = ["--cpus", str(args.cpus_per_node)] if args.cpus_per_node else []
+        if args.fast:
+            extra += ["--flush-ms", "50", "--snapshot-sec", "0"]
+        else:
+            if not args.no_access_log:
+                extra += ["--access-log", os.path.join(HERE, "logs", f"{name}.access.log")]
+            if args.flush_ms:
+                extra += ["--flush-ms", str(args.flush_ms)]
+        return [kvnode] + common + extra
+    if not args.python:
+        print("kvnode not available here; using the Python store (fast_server.py)")
+    return [sys.executable, os.path.join(HERE, "fast_server.py")] + common
+
+
+def selected(args):
+    if not args.nodes:
+        return NODES
+    wanted = [n.strip() for n in args.nodes.split(",")]
+    unknown = [n for n in wanted if n not in dict(NODES)]
+    if unknown:
+        sys.exit(f"Unknown node(s): {', '.join(unknown)}. Use store1, store2, store3.")
+    return [(n, p) for n, p in NODES if n in wanted]
+
+
+def start(args):
+    fresh = args.fresh
     if os.path.exists(PID_FILE):
         sys.exit("Cluster already running (cluster.pids exists). Run: python3 cluster.py stop")
     if fresh:
         shutil.rmtree(os.path.join(HERE, "data"), ignore_errors=True)
     os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
     pids = {}
-    for name, port in NODES:
+    for name, port in selected(args):
         if is_up(port):
             sys.exit(f"Port {port} is already in use. Stop whatever is running there first.")
         log = open(os.path.join(HERE, "logs", f"{name}.log"), "a")
-        proc = subprocess.Popen(
-            [sys.executable, os.path.join(HERE, "fast_server.py"), "--port", str(port),
-             "--data-dir", os.path.join(HERE, "data", name), "--node-id", name],
-            stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(node_command(name, port, args), stdout=log, stderr=subprocess.STDOUT)
         pids[name] = proc.pid
     with open(PID_FILE, "w") as f:
         json.dump(pids, f)
-    for name, port in NODES:                       # wait until every store answers
+    for name, port in selected(args):
         for _ in range(50):
             if is_up(port):
                 break
@@ -61,13 +80,13 @@ def start(fresh):
 
 
 def alive(pid):
-    if os.name == "nt":                            # Windows: os.kill(pid, 0) means something else
+    if os.name == "nt":
         return False
     try:
-        os.kill(pid, 0)                            # signal 0 only checks that the process exists
+        os.kill(pid, 0)
     except OSError:
         return False
-    try:                                           # reap it if it is our own finished child
+    try:
         return os.waitpid(pid, os.WNOHANG) == (0, 0)
     except (ChildProcessError, AttributeError, OSError):
         return True
@@ -91,7 +110,7 @@ def stop():
             os.kill(pid, signal.SIGTERM if hasattr(signal, "SIGTERM") else signal.SIGINT)
         except OSError:
             pass
-    for name, pid in pids.items():                 # wait until each store has saved and exited
+    for name, pid in pids.items():
         for _ in range(100):
             if not alive(pid):
                 break
@@ -104,5 +123,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["start", "stop", "status"])
     parser.add_argument("--fresh", action="store_true", help="delete old data before starting")
+    parser.add_argument("--python", action="store_true", help="run the Python store instead of kvnode")
+    parser.add_argument("--host", default="127.0.0.1", help="listen address (0.0.0.0 = reachable from other machines)")
+    parser.add_argument("--cpus-per-node", type=int, default=0, help="cores each kvnode may use (0 = all)")
+    parser.add_argument("--flush-ms", type=int, default=0, help="kvnode group-commit interval (0 = write-through)")
+    parser.add_argument("--fast", action="store_true",
+                        help="leaderboard mode: no access log, disk writes batched every 50 ms, snapshot only at shutdown")
+    parser.add_argument("--nodes", default="", help="start only these, e.g. store1 (one store per machine)")
+    parser.add_argument("--no-access-log", action="store_true",
+                        help="kvnode: do not record every GET/PUT/DELETE in logs/<store>.access.log")
     a = parser.parse_args()
-    {"start": lambda: start(a.fresh), "stop": stop, "status": status}[a.action]()
+    {"start": lambda: start(a), "stop": stop, "status": status}[a.action]()

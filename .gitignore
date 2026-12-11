@@ -1,8 +1,11 @@
-
-.venv/
+cluster.pids
+results/tuning_runs/
+kvnode/kvnode-*
 __pycache__/
+*.pyc
 .pytest_cache/
-data/
-logs/
-test-logs/
-*.py[cod]
+CodingAssignment4/data/
+CodingAssignment4/logs/
+CodingAssignment4/cluster.pids
+CodingAssignment4/results/tuning_runs/
+CodingAssignment4/kvnode/kvnode-*

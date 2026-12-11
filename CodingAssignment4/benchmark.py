@@ -1,38 +1,14 @@
-"""Leaderboard benchmark for the 3-node key-value store (Coding Assignment 4).
-
-Based on the Coding Assignment 1 benchmark (write every key, then read every key back and check
-its value), changed in four ways:
-
-1. Three nodes, consistent hashing in the client. Every key is hashed with the same ring as
-   Coding Assignment 3 (hash_ring.py: SHA-256, 100 virtual nodes per store) and sent straight to
-   the store that owns it. There is no router in between, so every request is one network hop.
-2. Many requests in flight. Each process runs CONCURRENCY workers on one asyncio event loop.
-   Each worker keeps one open (keep-alive) connection to each store.
-3. Several client processes (--processes) so the client can use more than one CPU core.
-   All processes start each phase at the same moment; the phase time is from the first start
-   to the last finish.
-4. A variety of operations: SET (write new keys), GET (read them back and check each value),
-   MIXED (half reads, half updates), and optionally DELETE.
-
-Reported per phase and overall:
-  throughput    = successful requests / seconds
-  average latency (ms) and p50 / p95 / p99
-  error rate    = (failed requests + wrong values) / all requests, in %
-
-Only the Python standard library is needed.
-
-Examples:
-  python3 benchmark.py                                  # 3 local stores on ports 8081-8083
-  python3 benchmark.py --ops 50000 --concurrency 16 --processes 2
-  python3 benchmark.py --urls http://store1:8080,http://store2:8080,http://store3:8080
-"""
 import argparse
-import asyncio
+import bisect
 import csv
+import errno
+import hashlib
 import json
 import multiprocessing as mp
 import os
-import statistics
+import select
+import selectors
+import socket
 import sys
 import time
 import uuid
@@ -40,136 +16,262 @@ from datetime import datetime
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
-# Reuse the Coding Assignment 3 hash ring instead of copying it into this folder.
 CA3_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "CodingAssignment3")
 sys.path.insert(0, os.path.abspath(CA3_DIR))
 
-from hash_ring import ConsistentHashRing  # noqa: E402  (CodingAssignment3/hash_ring.py)
+from hash_ring import ConsistentHashRing
 
 DEFAULT_URLS = "http://127.0.0.1:8081,http://127.0.0.1:8082,http://127.0.0.1:8083"
 
 
-# ---------- A minimal HTTP/1.1 keep-alive client ----------
+class FastRing(ConsistentHashRing):
 
-class Connection:
-    """One open TCP connection to one store. Sends a request and reads the full response."""
+    @staticmethod
+    def _hash(value):
+        return int.from_bytes(hashlib.sha256(str(value).encode("utf-8")).digest(), "big")
 
-    def __init__(self, host, port):
-        self.host, self.port = host, port
-        self.reader = self.writer = None
+    def get_node(self, key, _sha=hashlib.sha256, _from=int.from_bytes, _bisect=bisect.bisect_left):
+        index = _bisect(self.sorted_keys, _from(_sha(key.encode()).digest(), "big"))
+        return self.ring[self.sorted_keys[index if index < len(self.sorted_keys) else 0]]
 
-    async def request(self, method, path, body=b""):
-        if self.writer is None:
-            self.reader, self.writer = await asyncio.open_connection(self.host, self.port)
-        self.writer.write(
-            f"{method} {path} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
-            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
-        head = await self.reader.readuntil(b"\r\n\r\n")
-        status = int(head[9:12])
-        length = 0
-        for line in head.split(b"\r\n")[1:]:
-            if line[:15].lower() == b"content-length:":
-                length = int(line[15:])
-        data = await self.reader.readexactly(length) if length else b""
-        return status, data
+
+def default_processes():
+    cores = os.cpu_count() or 2
+    return max(1, round(cores * 2 / 3))
+
+
+class Poller:
+
+    def __init__(self):
+        if hasattr(select, "epoll"):
+            self.ep = select.epoll()
+            self.poll = self._poll_epoll
+        else:
+            self.sel = selectors.DefaultSelector()
+            self.poll = self._poll_sel
+
+    def register(self, fd):
+        if hasattr(self, "ep"):
+            self.ep.register(fd, select.EPOLLIN)
+        else:
+            self.sel.register(fd, selectors.EVENT_READ)
+
+    def unregister(self, fd):
+        try:
+            if hasattr(self, "ep"):
+                self.ep.unregister(fd)
+            else:
+                self.sel.unregister(fd)
+        except (KeyError, OSError, ValueError):
+            pass
+
+    def _poll_epoll(self, timeout):
+        return [fd for fd, _ in self.ep.poll(timeout)]
+
+    def _poll_sel(self, timeout):
+        return [key.fd for key, _ in self.sel.select(timeout)]
+
+
+def connect(address):
+    s = socket.create_connection(address, timeout=10)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    s.setblocking(False)
+    return s
+
+
+def send_all(sock, data):
+    sent = sock.send(data)
+    if sent < len(data):
+        sock.setblocking(True)
+        try:
+            sock.sendall(data[sent:])
+        finally:
+            sock.setblocking(False)
+
+
+def parse_response(buf):
+    end = buf.find(b"\r\n\r\n")
+    if end < 0:
+        return None
+    head = buf[:end]
+    length = 0
+    i = head.find(b"\r\nContent-Length:")
+    if i < 0:
+        i = head.lower().find(b"\r\ncontent-length:")
+    if i >= 0:
+        j = head.find(b"\r\n", i + 2)
+        length = int(head[i + 17:j if j >= 0 else len(head)])
+    start = end + 4
+    if len(buf) < start + length:
+        return None
+    return int(head[9:12]), buf[start:start + length], buf[start + length:]
+
+
+def value_suffix(value):
+    v = json.dumps(value)
+    return (b'"value":' + json.dumps(value, separators=(",", ":")).encode() + b"}",
+            b'"value": ' + v.encode() + b"}")
+
+
+def value_matches(body, expected, suffixes):
+    if body.endswith(suffixes[0]) or body.endswith(suffixes[1]):
+        return True
+    try:
+        return json.loads(body).get("value") == expected
+    except ValueError:
+        return False
+
+
+def build_work(phase, keys, values, new_values):
+    work = []
+    for i, key in enumerate(keys):
+        op = phase
+        if phase == "mixed":
+            op = "get" if i % 2 == 0 else "set"
+        if op == "set":
+            v = new_values[i] if phase == "mixed" else values[i]
+            body = json.dumps({"value": v}).encode()
+            req = (f"PUT /{key} HTTP/1.1\r\nHost: kv\r\nContent-Type: application/json\r\n"
+                   f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+            work.append(("set", key, req, None))
+        elif op == "get":
+            req = f"GET /{key} HTTP/1.1\r\nHost: kv\r\n\r\n".encode()
+            work.append(("get", key, req, (values[i], value_suffix(values[i]))))
+        elif op == "delete":
+            req = f"DELETE /{key} HTTP/1.1\r\nHost: kv\r\n\r\n".encode()
+            work.append(("delete", key, req, None))
+        else:
+            raise ValueError(phase)
+    return work
+
+
+class Pool:
+
+    def __init__(self, addresses, concurrency):
+        self.addresses = addresses
+        self.poller = Poller()
+        self.owner = {}
+        self.socks = [{} for _ in range(concurrency)]
+        for w in range(concurrency):
+            for url in addresses:
+                self.open_sock(w, url)
+
+    def open_sock(self, w, url):
+        s = connect(self.addresses[url])
+        self.socks[w][url] = s
+        self.owner[s.fileno()] = (w, url)
+        self.poller.register(s.fileno())
+        return s
+
+    def drop_sock(self, w, url):
+        s = self.socks[w].pop(url, None)
+        if s is not None:
+            self.owner.pop(s.fileno(), None)
+            self.poller.unregister(s.fileno())
+            s.close()
 
     def close(self):
-        if self.writer is not None:
-            self.writer.close()
-            self.reader = self.writer = None
+        for w in range(len(self.socks)):
+            for url in list(self.socks[w]):
+                self.drop_sock(w, url)
 
 
-# ---------- One phase inside one process ----------
+def run_phase(ring, addresses, work, concurrency, pool=None):
+    own_pool = pool is None
+    if own_pool:
+        pool = Pool(addresses, concurrency)
+    poller, owner, socks = pool.poller, pool.owner, pool.socks
+    open_sock, drop_sock = pool.open_sock, pool.drop_sock
 
-async def one_request(conn, op, key, value):
-    """Returns 'ok', 'mismatch' or 'error'."""
-    if op == "set":
-        status, _ = await conn.request("PUT", "/" + key, json.dumps({"value": value}).encode())
-        return "ok" if status in (200, 201) else "error"
-    if op == "get":
-        status, data = await conn.request("GET", "/" + key)
-        if status != 200:
-            return "error"
-        return "ok" if json.loads(data).get("value") == value else "mismatch"
-    if op == "delete":
-        status, _ = await conn.request("DELETE", "/" + key)
-        return "ok" if status == 200 else "error"
-    raise ValueError(op)
+    latencies = []
+    errors = mismatches = 0
+    in_flight = [None] * concurrency
+    buffers = [b""] * concurrency
+    nxt = 0
+    total = len(work)
+    perf = time.perf_counter
+    get_node = ring.get_node
 
-
-async def run_phase(ring, addresses, work, concurrency):
-    """work = list of (op, key, value). Returns (latencies_seconds, errors, mismatches)."""
-    latencies, counts = [], {"error": 0, "mismatch": 0}
-    next_item = 0
-
-    async def worker():
-        nonlocal next_item
-        conns = {url: Connection(*addresses[url]) for url in addresses}
-        while next_item < len(work):
-            op, key, value = work[next_item]
-            next_item += 1
-            conn = conns[ring.get_node(key)]          # consistent hashing picks the store
-            started = time.perf_counter()
+    def start_next(w):
+        nonlocal nxt, errors
+        while nxt < total:
+            op, key, req, expected = work[nxt]
+            nxt += 1
+            url = get_node(key)
+            s = socks[w].get(url)
             try:
-                result = await one_request(conn, op, key, value)
-            except (OSError, asyncio.IncompleteReadError, ValueError):
-                result = "error"
-                conn.close()                          # reconnect on the next request
-            elapsed = time.perf_counter() - started
-            if result == "ok":
-                latencies.append(elapsed)
+                if s is None:
+                    s = open_sock(w, url)
+                started = perf()
+                send_all(s, req)
+            except OSError:
+                errors += 1
+                drop_sock(w, url)
+                continue
+            in_flight[w] = (op, expected, started, url)
+            return True
+        in_flight[w] = None
+        return False
+
+    busy = sum(start_next(w) for w in range(concurrency))
+    while busy:
+        ready = poller.poll(10.0)
+        if not ready:
+            for w in range(concurrency):
+                if in_flight[w] is not None:
+                    errors += 1
+                    drop_sock(w, in_flight[w][3])
+                    buffers[w] = b""
+                    busy -= 1
+                    if start_next(w):
+                        busy += 1
+            continue
+        for fd in ready:
+            w, url = owner.get(fd, (None, None))
+            if w is None:
+                continue
+            s = socks[w][url]
+            try:
+                data = s.recv(65536)
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                data = b""
+            flight = in_flight[w]
+            if not data:
+                drop_sock(w, url)
+                if flight is not None and flight[3] == url:
+                    errors += 1
+                    buffers[w] = b""
+                    if not start_next(w):
+                        busy -= 1
+                continue
+            buf = buffers[w] + data
+            parsed = parse_response(buf)
+            if parsed is None:
+                buffers[w] = buf
+                continue
+            done = perf()
+            status, body, _ = parsed
+            buffers[w] = b""
+            op, expected, started, _ = flight
+            if op == "get":
+                if status != 200:
+                    errors += 1
+                elif value_matches(body, expected[0], expected[1]):
+                    latencies.append(done - started)
+                else:
+                    mismatches += 1
+            elif status in (200, 201):
+                latencies.append(done - started)
             else:
-                counts[result] += 1
-        for conn in conns.values():
-            conn.close()
+                errors += 1
+            if not start_next(w):
+                busy -= 1
 
-    await asyncio.gather(*(worker() for _ in range(concurrency)))
-    return latencies, counts["error"], counts["mismatch"]
-
-
-def make_work(phase, keys, values, new_values):
-    if phase == "set":
-        return [("set", k, v) for k, v in zip(keys, values)]
-    if phase == "get":
-        return [("get", k, v) for k, v in zip(keys, values)]
-    if phase == "mixed":       # even positions: read and check; odd positions: update
-        return [("get", k, v) if i % 2 == 0 else ("set", k, nv)
-                for i, (k, v, nv) in enumerate(zip(keys, values, new_values))]
-    if phase == "delete":
-        return [("delete", k, None) for k in keys]
-    raise ValueError(phase)
-
-
-def client_process(index, args, phases, barrier, results):
-    """Runs every phase on this process's share of the keys and reports the raw numbers."""
-    ring = ConsistentHashRing(replicas=args.replicas)
-    addresses = {}
-    for url in args.url_list:
-        ring.add_node(url)
-        parts = urlsplit(url)
-        addresses[url] = (parts.hostname, parts.port or 80)
-
-    mine = range(index, args.ops, args.processes)                # every Nth key
-    keys = [f"{args.tag}-{i:07d}" for i in mine]
-    values = [make_value(i, args.value_size) for i in mine]
-    new_values = [make_value(i + 1, args.value_size) for i in mine]
-
-    async def main():
-        if args.warmup:                                           # untimed: open connections
-            wk = [f"warmup-{args.tag}-{index}-{i}" for i in range(args.warmup)]
-            wv = [make_value(i, args.value_size) for i in range(args.warmup)]
-            for p in ("set", "get", "delete"):
-                await run_phase(ring, addresses, make_work(p, wk, wv, wv), args.concurrency)
-        out = {}
-        for phase in phases:
-            work = make_work(phase, keys, values, new_values)
-            await asyncio.get_running_loop().run_in_executor(None, barrier.wait)   # start together
-            start = time.time()
-            latencies, errors, mismatches = await run_phase(ring, addresses, work, args.concurrency)
-            out[phase] = (start, time.time(), latencies, errors, mismatches)
-        return out
-
-    results.put((index, asyncio.run(main())))
+    if own_pool:
+        pool.close()
+    return latencies, errors, mismatches
 
 
 def make_value(i, size):
@@ -177,7 +279,44 @@ def make_value(i, size):
     return (text * (size // len(text) + 1))[:size]
 
 
-# ---------- Statistics and reporting ----------
+def client_process(index, args, phases, barrier, results):
+    try:
+        ring = FastRing(replicas=args.replicas)
+        addresses = {}
+        for url in args.url_list:
+            ring.add_node(url)
+            parts = urlsplit(url)
+            addresses[url] = (parts.hostname, parts.port or 80)
+
+        mine = range(index, args.ops, args.processes)
+        keys = [f"{args.tag}-{i:08d}" for i in mine]
+        values = [make_value(i, args.value_size) for i in mine]
+        new_values = [make_value(i + 1, args.value_size) for i in mine]
+
+        pool = Pool(addresses, args.concurrency)
+
+        if args.warmup:
+            wk = [f"warmup-{args.tag}-{index}-{i}" for i in range(args.warmup)]
+            wv = [make_value(i, args.value_size) for i in range(args.warmup)]
+            for p in ("set", "get", "delete"):
+                run_phase(ring, addresses, build_work(p, wk, wv, wv), args.concurrency, pool)
+
+        out = {}
+        for phase in phases:
+            work = build_work(phase, keys, values, new_values)
+            if phase == "get" and "mixed" in out:
+                work = build_work(phase, keys, [new_values[i] if i % 2 else values[i]
+                                                for i in range(len(keys))], new_values)
+            barrier.wait()
+            start = time.time()
+            latencies, errors, mismatches = run_phase(ring, addresses, work, args.concurrency, pool)
+            out[phase] = (start, time.time(), latencies, errors, mismatches)
+        pool.close()
+        results.put((index, out, None))
+    except Exception as e:
+        barrier.abort()
+        results.put((index, None, f"{type(e).__name__}: {e}"))
+
 
 def percentile(sorted_values, p):
     if not sorted_values:
@@ -186,7 +325,6 @@ def percentile(sorted_values, p):
 
 
 def summarize(name, parts):
-    """parts = list of (start, end, latencies, errors, mismatches), one per process."""
     start = min(p[0] for p in parts)
     end = max(p[1] for p in parts)
     latencies = sorted(x for p in parts for x in p[2])
@@ -196,14 +334,14 @@ def summarize(name, parts):
     total = ok + errors + mismatches
     seconds = end - start
     return {
-        "phase": name, "requests": total, "ok": ok, "errors": errors, "mismatches": mismatches,
+        "phase": name.upper(), "requests": total, "ok": ok, "errors": errors, "mismatches": mismatches,
         "error_rate_pct": round(100 * (errors + mismatches) / total, 4) if total else 0.0,
         "seconds": round(seconds, 3),
         "throughput_ops_s": round(ok / seconds, 1) if seconds > 0 else 0.0,
-        "avg_ms": round(1000 * statistics.mean(latencies), 3) if latencies else float("nan"),
-        "p50_ms": round(1000 * percentile(latencies, 50), 3),
-        "p95_ms": round(1000 * percentile(latencies, 95), 3),
-        "p99_ms": round(1000 * percentile(latencies, 99), 3),
+        "avg_ms": round(1000 * sum(latencies) / ok, 4) if ok else float("nan"),
+        "p50_ms": round(1000 * percentile(latencies, 50), 4),
+        "p95_ms": round(1000 * percentile(latencies, 95), 4),
+        "p99_ms": round(1000 * percentile(latencies, 99), 4),
         "_latency_sum": sum(latencies),
     }
 
@@ -219,7 +357,7 @@ def overall(rows):
         "error_rate_pct": round(100 * bad / total, 4) if total else 0.0,
         "seconds": round(seconds, 3),
         "throughput_ops_s": round(ok / seconds, 1) if seconds > 0 else 0.0,
-        "avg_ms": round(1000 * sum(r["_latency_sum"] for r in rows) / ok, 3) if ok else float("nan"),
+        "avg_ms": round(1000 * sum(r["_latency_sum"] for r in rows) / ok, 4) if ok else float("nan"),
         "p50_ms": "", "p95_ms": "", "p99_ms": "",
     }
 
@@ -231,74 +369,91 @@ FIELDS = ["phase", "requests", "ok", "errors", "mismatches", "error_rate_pct", "
 def main():
     parser = argparse.ArgumentParser(description="Benchmark a 3-node key-value store")
     parser.add_argument("--urls", default=DEFAULT_URLS, help="comma-separated store URLs")
-    parser.add_argument("--ops", type=int, default=30000, help="keys per phase (all processes together)")
-    parser.add_argument("--concurrency", type=int, default=16, help="requests in flight per process")
+    parser.add_argument("--ops", type=int, default=300000, help="keys per phase (all processes together)")
     parser.add_argument("--processes", type=int, default=0,
-                        help="client processes (default: 1 on a 2-core laptop, 2 on bigger ones)")
+                        help="client processes (default: about 2/3 of the CPU cores)")
+    parser.add_argument("--concurrency", type=int, default=4,
+                        help="requests in flight per process (one per connection, never pipelined)")
+    parser.add_argument("--phases", default="set,get,mixed", help="any of set,get,mixed,delete in order")
     parser.add_argument("--value-size", type=int, default=100, help="characters per value")
-    parser.add_argument("--warmup", type=int, default=500, help="untimed requests per process first")
+    parser.add_argument("--warmup", type=int, default=2000, help="untimed requests per process first")
     parser.add_argument("--replicas", type=int, default=100, help="virtual nodes per store on the ring")
-    parser.add_argument("--delete", action="store_true", help="also time a DELETE phase at the end")
-    parser.add_argument("--out-dir", default="results")
+    parser.add_argument("--out-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "results"))
     parser.add_argument("--label", default="", help="name for this run in results/summary.csv")
+    parser.add_argument("--quiet", action="store_true", help="only print the final line")
+    parser.add_argument("--tag", default="", help="key prefix (default: random, so every run writes new "
+                        "keys). Use the same tag for a SET run, a restart, then a GET run to check durability")
     args = parser.parse_args()
 
     args.url_list = [u.strip().rstrip("/") for u in args.urls.split(",") if u.strip()]
-    if args.processes <= 0:
-        args.processes = max(1, min(2, (os.cpu_count() or 2) // 2))
-    args.tag = "bench-" + uuid.uuid4().hex[:6]                       # new keys every run
+    args.processes = args.processes if args.processes > 0 else default_processes()
+    args.tag = args.tag or "bench-" + uuid.uuid4().hex[:6]
+    phases = [p.strip().lower() for p in args.phases.split(",") if p.strip()]
+    if any(p not in ("set", "get", "mixed", "delete") for p in phases):
+        sys.exit("--phases may only contain set, get, mixed, delete")
 
-    for url in args.url_list:                                        # fail fast if a store is down
+    for url in args.url_list:
         try:
             with urlopen(url + "/", timeout=5) as r:
                 node = json.loads(r.read()).get("node", "?")
         except OSError as e:
             sys.exit(f"Cannot reach {url}: {e}. Start the cluster first (python3 cluster.py start).")
-        print(f"  {url} is up ({node})")
+        if not args.quiet:
+            print(f"  {url} is up ({node})")
 
-    phases = ["set", "get", "mixed"] + (["delete"] if args.delete else [])
-    print(f"\nBenchmark: {len(args.url_list)} stores, {args.ops} keys per phase, "
-          f"{args.processes} process(es) x {args.concurrency} concurrent requests, "
-          f"value size {args.value_size}, phases {', '.join(phases)}")
+    if not args.quiet:
+        print(f"\nBenchmark: {len(args.url_list)} stores, {args.ops} keys per phase, "
+              f"{args.processes} process(es) x {args.concurrency} requests in flight, "
+              f"value size {args.value_size}, phases {', '.join(phases)}")
 
-    ctx = mp.get_context("spawn")                                    # same behaviour on Mac/Linux/Windows
+    ctx = mp.get_context("spawn")
     barrier, results = ctx.Barrier(args.processes), ctx.Queue()
     procs = [ctx.Process(target=client_process, args=(i, args, phases, barrier, results))
              for i in range(args.processes)]
     for p in procs:
         p.start()
-    per_process = dict(results.get() for _ in procs)
+    per_process, problems = {}, []
+    for _ in procs:
+        index, out, problem = results.get()
+        if problem:
+            problems.append(f"client process {index}: {problem}")
+        else:
+            per_process[index] = out
     for p in procs:
         p.join()
+    if problems:
+        sys.exit("\n".join(problems))
 
     rows = [summarize(ph, [per_process[i][ph] for i in per_process]) for ph in phases]
     rows.append(overall(rows))
 
-    print(f"\n{'phase':<9}{'requests':>9}{'errors':>8}{'err %':>8}{'ops/s':>11}"
-          f"{'avg ms':>9}{'p50 ms':>9}{'p95 ms':>9}{'p99 ms':>9}")
-    for r in rows:
-        print(f"{r['phase']:<9}{r['requests']:>9}{r['errors'] + r['mismatches']:>8}{r['error_rate_pct']:>8}"
-              f"{r['throughput_ops_s']:>11}{r['avg_ms']:>9}{r['p50_ms']:>9}{r['p95_ms']:>9}{r['p99_ms']:>9}")
+    if not args.quiet:
+        print(f"\n{'phase':<9}{'requests':>10}{'errors':>8}{'err %':>8}{'ops/s':>11}"
+              f"{'avg ms':>9}{'p50 ms':>9}{'p95 ms':>9}{'p99 ms':>9}")
+        for r in rows:
+            print(f"{r['phase']:<9}{r['requests']:>10}{r['errors'] + r['mismatches']:>8}"
+                  f"{r['error_rate_pct']:>8}{r['throughput_ops_s']:>11}{r['avg_ms']:>9}"
+                  f"{r['p50_ms']:>9}{r['p95_ms']:>9}{r['p99_ms']:>9}")
     o = rows[-1]
     print(f"\nTHROUGHPUT {o['throughput_ops_s']} requests/s | AVERAGE LATENCY {o['avg_ms']} ms | "
           f"ERROR RATE {o['error_rate_pct']} %")
 
     os.makedirs(args.out_dir, exist_ok=True)
     stamp = datetime.now().isoformat(timespec="seconds")
-    label = args.label or f"c{args.concurrency}_p{args.processes}"
+    label = args.label or f"p{args.processes}_c{args.concurrency}"
     summary = os.path.join(args.out_dir, "summary.csv")
     new = not os.path.exists(summary)
     with open(summary, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["timestamp", "label", "ops", "concurrency", "processes",
+        w = csv.DictWriter(f, fieldnames=["timestamp", "label", "cpus", "ops", "concurrency", "processes",
                                           "value_size"] + FIELDS, extrasaction="ignore")
         if new:
             w.writeheader()
         for r in rows:
-            w.writerow({"timestamp": stamp, "label": label, "ops": args.ops, "concurrency": args.concurrency,
-                        "processes": args.processes, "value_size": args.value_size, **r})
-    print(f"Saved to {summary}")
-    if o["errors"] or o["mismatches"]:
-        sys.exit(1)
+            w.writerow({"timestamp": stamp, "label": label, "cpus": os.cpu_count(), "ops": args.ops,
+                        "concurrency": args.concurrency, "processes": args.processes,
+                        "value_size": args.value_size, **r})
+    if not args.quiet:
+        print(f"Saved to {summary}")
 
 
 if __name__ == "__main__":
