@@ -40,11 +40,10 @@ from datetime import datetime
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
-# Reuse the Coding Assignment 3 hash ring instead of copying it into this folder.
-CA3_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "CodingAssignment3")
-sys.path.insert(0, os.path.abspath(CA3_DIR))
+# Consistent-hash ring from Coding Assignment 3 (ca3/hash_ring.py is an unchanged copy).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ca3"))
 
-from hash_ring import ConsistentHashRing  # noqa: E402  (CodingAssignment3/hash_ring.py)
+from hash_ring import ConsistentHashRing  # noqa: E402  (copy of CodingAssignment3/hash_ring.py)
 
 DEFAULT_URLS = "http://127.0.0.1:8081,http://127.0.0.1:8082,http://127.0.0.1:8083"
 

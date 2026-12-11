@@ -16,10 +16,11 @@ from datetime import datetime
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
-CA3_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "CodingAssignment3")
-sys.path.insert(0, os.path.abspath(CA3_DIR))
+# Consistent-hash ring from Coding Assignment 3 (ca3/hash_ring.py is an unchanged copy, so this folder
+# runs on its own).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ca3"))
 
-from hash_ring import ConsistentHashRing
+from hash_ring import ConsistentHashRing  # noqa: E402
 
 DEFAULT_URLS = "http://127.0.0.1:8081,http://127.0.0.1:8082,http://127.0.0.1:8083"
 
@@ -35,9 +36,16 @@ class FastRing(ConsistentHashRing):
         return self.ring[self.sorted_keys[index if index < len(self.sorted_keys) else 0]]
 
 
+def usable_cpus():
+    """CPU cores this program may run on (a server may limit it to fewer than the machine has)."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 2
+
+
 def default_processes():
-    cores = os.cpu_count() or 2
-    return max(1, round(cores * 2 / 3))
+    return max(1, round(usable_cpus() * 2 / 3))
 
 
 class Poller:
@@ -154,7 +162,10 @@ class Pool:
         self.socks = [{} for _ in range(concurrency)]
         for w in range(concurrency):
             for url in addresses:
-                self.open_sock(w, url)
+                try:
+                    self.open_sock(w, url)
+                except OSError:
+                    pass        # retried when a request needs it; a failed request counts as an error
 
     def open_sock(self, w, url):
         s = connect(self.addresses[url])
@@ -313,6 +324,9 @@ def client_process(index, args, phases, barrier, results):
             out[phase] = (start, time.time(), latencies, errors, mismatches)
         pool.close()
         results.put((index, out, None))
+    except KeyboardInterrupt:
+        barrier.abort()
+        results.put((index, None, "interrupted"))
     except Exception as e:
         barrier.abort()
         results.put((index, None, f"{type(e).__name__}: {e}"))
@@ -372,7 +386,7 @@ def main():
     parser.add_argument("--ops", type=int, default=300000, help="keys per phase (all processes together)")
     parser.add_argument("--processes", type=int, default=0,
                         help="client processes (default: about 2/3 of the CPU cores)")
-    parser.add_argument("--concurrency", type=int, default=4,
+    parser.add_argument("--concurrency", type=int, default=8,
                         help="requests in flight per process (one per connection, never pipelined)")
     parser.add_argument("--phases", default="set,get,mixed", help="any of set,get,mixed,delete in order")
     parser.add_argument("--value-size", type=int, default=100, help="characters per value")
@@ -438,23 +452,46 @@ def main():
     print(f"\nTHROUGHPUT {o['throughput_ops_s']} requests/s | AVERAGE LATENCY {o['avg_ms']} ms | "
           f"ERROR RATE {o['error_rate_pct']} %")
 
-    os.makedirs(args.out_dir, exist_ok=True)
     stamp = datetime.now().isoformat(timespec="seconds")
     label = args.label or f"p{args.processes}_c{args.concurrency}"
     summary = os.path.join(args.out_dir, "summary.csv")
-    new = not os.path.exists(summary)
-    with open(summary, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["timestamp", "label", "cpus", "ops", "concurrency", "processes",
-                                          "value_size"] + FIELDS, extrasaction="ignore")
+    try:
+        save_rows(summary, [{"timestamp": stamp, "label": label, "cpus": usable_cpus(), "ops": args.ops,
+                             "concurrency": args.concurrency, "processes": args.processes,
+                             "value_size": args.value_size, **r} for r in rows])
+        if not args.quiet:
+            print(f"Saved to {summary}")
+    except OSError as e:
+        print(f"(could not save results to {summary}: {e})")
+
+
+CSV_FIELDS = ["timestamp", "label", "cpus", "ops", "concurrency", "processes", "value_size"] + FIELDS
+
+
+def save_rows(path, rows):
+    """Append rows to the results CSV. A file written with an older column list is rewritten first,
+    so every row stays under the right header."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    if os.path.exists(path):
+        with open(path, newline="") as f:
+            lines = list(csv.reader(f))
+        header = lines[0] if lines else None
+        if header and header != CSV_FIELDS:
+            old = [dict(zip(header if len(r) == len(header) else CSV_FIELDS, r)) for r in lines[1:] if r]
+            with open(path, "w", newline="") as out:
+                w = csv.DictWriter(out, fieldnames=CSV_FIELDS, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(old)
+    new = not os.path.exists(path) or os.path.getsize(path) == 0
+    with open(path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
         if new:
             w.writeheader()
-        for r in rows:
-            w.writerow({"timestamp": stamp, "label": label, "cpus": os.cpu_count(), "ops": args.ops,
-                        "concurrency": args.concurrency, "processes": args.processes,
-                        "value_size": args.value_size, **r})
-    if not args.quiet:
-        print(f"Saved to {summary}")
+        w.writerows(rows)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
