@@ -1,7 +1,3 @@
-"""Tests for fast_server.py. Each test starts a real store process on a free port.
-
-Run from the CodingAssignment4 folder:  python3 -m pytest -q
-"""
 import http.client
 import json
 import os
@@ -21,9 +17,27 @@ def free_port():
         return s.getsockname()[1]
 
 
+sys.path.insert(0, HERE)
+from build import find_kvnode
+
+SERVER = "python"
+
+
+@pytest.fixture(autouse=True, params=["python", "go"])
+def server_kind(request):
+    global SERVER
+    if request.param == "go" and not find_kvnode():
+        pytest.skip("kvnode binary not available")
+    SERVER = request.param
+    yield request.param
+
+
 def start_store(port, data_dir):
-    proc = subprocess.Popen([sys.executable, os.path.join(HERE, "fast_server.py"),
-                             "--port", str(port), "--data-dir", str(data_dir), "--node-id", "test"],
+    if SERVER == "go":
+        cmd = [find_kvnode()]
+    else:
+        cmd = [sys.executable, os.path.join(HERE, "fast_server.py")]
+    proc = subprocess.Popen(cmd + ["--port", str(port), "--data-dir", str(data_dir), "--node-id", "test"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(50):
         try:
@@ -65,7 +79,7 @@ def test_put_get_update_delete(store):
     port, _ = store
     assert call(port, "PUT", "/a", {"value": "one"})[0] == 201
     assert call(port, "GET", "/a") == (200, {"key": "a", "value": "one"})
-    assert call(port, "POST", "/a", {"value": {"n": 2}})[0] == 200          # update, any JSON value
+    assert call(port, "POST", "/a", {"value": {"n": 2}})[0] == 200
     assert call(port, "GET", "/a")[1]["value"] == {"n": 2}
     assert call(port, "DELETE", "/a")[0] == 200
     assert call(port, "GET", "/a")[0] == 404
@@ -102,11 +116,11 @@ def test_request_split_into_pieces_and_pipelined(store):
     body = b'{"value": "x"}'
     req = (b"PUT /p HTTP/1.1\r\nHost: t\r\nContent-Length: %d\r\n\r\n" % len(body)) + body
     s = socket.create_connection(("127.0.0.1", port))
-    for i in range(0, len(req), 7):                     # one request in many small pieces
+    for i in range(0, len(req), 7):
         s.sendall(req[i:i + 7])
         time.sleep(0.01)
     get = b"GET /p HTTP/1.1\r\nHost: t\r\n\r\n"
-    s.sendall(get + get)                                # two requests in one packet
+    s.sendall(get + get)
     data = b""
     deadline = time.time() + 5
     while data.count(b"HTTP/1.1") < 3 and time.time() < deadline:
@@ -133,7 +147,7 @@ def test_data_survives_kill(tmp_path):
     port = free_port()
     proc = start_store(port, tmp_path / "data")
     call(port, "PUT", "/crash", {"value": "safe"})
-    proc.kill()                                         # no clean shutdown: recovery uses the WAL
+    proc.kill()
     proc.wait(timeout=10)
     proc = start_store(port, tmp_path / "data")
     try:
